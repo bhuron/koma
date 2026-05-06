@@ -109,11 +109,26 @@ func (s *Source) Search(query string) ([]*source.Manga, error) {
 }
 
 func (s *Source) ChaptersOf(manga *source.Manga) ([]*source.Chapter, error) {
-	req, err := s.newRequest("GET", manga.URL)
+	// Extract series UUID from manga URL (e.g. https://weebcentral.com/series/{UUID}/{slug})
+	u, err := url.Parse(manga.URL)
+	if err != nil {
+		return nil, fmt.Errorf("weebcentral: invalid manga URL: %w", err)
+	}
+	pathParts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(pathParts) < 2 || pathParts[0] != "series" {
+		return nil, fmt.Errorf("weebcentral: unexpected URL format: %s", manga.URL)
+	}
+	seriesUUID := pathParts[1]
+
+	// Use the full-chapter-list endpoint to get all chapters at once.
+	// The series page only shows a preview (first + last chapters) with a
+	// "Show All Chapters" button that loads this endpoint via HTMX.
+	fullURL := fmt.Sprintf("%s/series/%s/full-chapter-list", baseURL, seriesUUID)
+	req, err := s.newRequest("GET", fullURL)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Referer", baseURL)
+	req.Header.Set("Referer", manga.URL)
 
 	doc, err := s.fetchDocument(req)
 	if err != nil {
@@ -121,14 +136,14 @@ func (s *Source) ChaptersOf(manga *source.Manga) ([]*source.Chapter, error) {
 	}
 
 	var chapters []*source.Chapter
-	doc.Find("#chapter-list > div").Each(func(i int, sel *goquery.Selection) {
-		link := sel.Find("a[href*='/chapters/']").First()
-		href, exists := link.Attr("href")
+	// The full-chapter-list endpoint returns chapter divs without a wrapper.
+	doc.Find("a[href*='/chapters/']").Each(func(i int, sel *goquery.Selection) {
+		href, exists := sel.Attr("href")
 		if !exists {
 			return
 		}
 
-		name := strings.TrimSpace(link.Find("span.grow span").First().Text())
+		name := strings.TrimSpace(sel.Find("span.grow span").First().Text())
 		if name == "" {
 			name = fmt.Sprintf("Chapter %d", i+1)
 		}
@@ -140,8 +155,8 @@ func (s *Source) ChaptersOf(manga *source.Manga) ([]*source.Chapter, error) {
 			Manga: manga,
 		}
 
-		// Parse publish date from time element
-		if datetime, exists := sel.Find("time").Attr("datetime"); exists {
+		// Parse publish date from the parent div's time element
+		if datetime, exists := sel.Closest("div").Find("time").Attr("datetime"); exists {
 			if t, err := time.Parse(time.RFC3339, datetime); err == nil {
 				chapter.PublishDate.Year = t.Year()
 				chapter.PublishDate.Month = int(t.Month())
@@ -151,6 +166,10 @@ func (s *Source) ChaptersOf(manga *source.Manga) ([]*source.Chapter, error) {
 
 		chapters = append(chapters, chapter)
 	})
+
+	if len(chapters) == 0 {
+		return nil, fmt.Errorf("weebcentral: no chapters found for %s", manga.Name)
+	}
 
 	// Chapters are in descending order (newest first), reverse to ascending
 	for i, j := 0, len(chapters)-1; i < j; i, j = i+1, j-1 {
